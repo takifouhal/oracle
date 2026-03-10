@@ -130,6 +130,45 @@ function buildGeminiCookieMap<
   return cookieMap;
 }
 
+async function readGeminiChromeCookies(
+  browserConfig: BrowserRunOptions["config"],
+): Promise<{
+  profile: string | undefined;
+  sources: string[];
+  cookies: CookieParam[];
+  warnings: string[];
+}> {
+  const profileCandidate =
+    browserConfig?.chromeCookiePath ?? browserConfig?.chromeProfile ?? undefined;
+  const profile =
+    typeof profileCandidate === "string" && profileCandidate.trim().length > 0
+      ? profileCandidate.trim()
+      : undefined;
+
+  const sources = [
+    "https://gemini.google.com",
+    "https://accounts.google.com",
+    "https://www.google.com",
+  ];
+
+  const result = await getCookies({
+    url: sources[0],
+    origins: sources,
+    names: [...GEMINI_COOKIE_NAMES],
+    browsers: ["chrome"],
+    mode: "merge",
+    chromeProfile: profile,
+    timeoutMs: 5_000,
+  });
+
+  return {
+    profile,
+    sources,
+    cookies: result.cookies as CookieParam[],
+    warnings: result.warnings,
+  };
+}
+
 function hasRequiredGeminiCookies(cookieMap: Record<string, string>): boolean {
   return GEMINI_REQUIRED_COOKIES.every((name) => Boolean(cookieMap[name]));
 }
@@ -205,7 +244,7 @@ async function runGeminiDeepThinkViaBrowser(
   });
   try {
     const client = session.client;
-    const { Runtime, Page } = client;
+    const { Runtime, Page, Network } = client;
     if (
       !Runtime ||
       typeof Runtime.enable !== "function" ||
@@ -216,8 +255,21 @@ async function runGeminiDeepThinkViaBrowser(
     if (!Page || typeof Page.enable !== "function" || typeof Page.navigate !== "function") {
       throw new Error("Chrome Page domain unavailable for Gemini Deep Think DOM automation.");
     }
+    if (!Network || typeof Network.enable !== "function" || typeof Network.setCookie !== "function") {
+      throw new Error("Chrome Network domain unavailable for Gemini Deep Think DOM automation.");
+    }
     await Runtime.enable();
     await Page.enable();
+    await Network.enable({});
+    if (browserConfig?.cookieSync !== false) {
+      const cookieCount = await syncGeminiCookiesToSession(Network, browserConfig, log);
+      if (cookieCount > 0) {
+        const profileLabel = browserConfig?.chromeProfile ?? "Default";
+        log?.(
+          `[gemini-web] Synced ${cookieCount} Gemini cookie(s) from Chrome profile ${profileLabel} into the Deep Think browser session.`,
+        );
+      }
+    }
 
     const evaluate = async <T>(expression: string): Promise<T | undefined> => {
       const { result } = await Runtime.evaluate({ expression, returnByValue: true });
@@ -277,28 +329,7 @@ async function loadGeminiCookiesFromChrome(
 ): Promise<GeminiCookieLoadResult> {
   try {
     // Learned: Gemini web relies on Google auth cookies in the *browser* profile, not API keys.
-    const profileCandidate =
-      browserConfig?.chromeCookiePath ?? browserConfig?.chromeProfile ?? undefined;
-    const profile =
-      typeof profileCandidate === "string" && profileCandidate.trim().length > 0
-        ? profileCandidate.trim()
-        : undefined;
-
-    const sources = [
-      "https://gemini.google.com",
-      "https://accounts.google.com",
-      "https://www.google.com",
-    ];
-
-    const { cookies, warnings } = await getCookies({
-      url: sources[0],
-      origins: sources,
-      names: [...GEMINI_COOKIE_NAMES],
-      browsers: ["chrome"],
-      mode: "merge",
-      chromeProfile: profile,
-      timeoutMs: 5_000,
-    });
+    const { cookies, warnings } = await readGeminiChromeCookies(browserConfig);
     if (warnings.length && log?.verbose) {
       log(`[gemini-web] Cookie warnings:\n- ${warnings.join("\n- ")}`);
     }
@@ -314,6 +345,56 @@ async function loadGeminiCookiesFromChrome(
       `[gemini-web] Failed to load Chrome cookies via node: ${error instanceof Error ? error.message : String(error ?? "")}`,
     );
     return { cookieMap: {}, warnings: [] };
+  }
+}
+
+async function syncGeminiCookiesToSession(
+  Network: {
+    setCookie: (...args: any[]) => Promise<{ success?: boolean }>;
+  },
+  browserConfig: BrowserRunOptions["config"],
+  log?: BrowserLogger,
+): Promise<number> {
+  try {
+    const { cookies, warnings } = await readGeminiChromeCookies(browserConfig);
+    if (warnings.length && log?.verbose) {
+      log(`[gemini-web] Cookie warnings:\n- ${warnings.join("\n- ")}`);
+    }
+
+    let applied = 0;
+    for (const cookie of cookies) {
+      if (!cookie?.name || typeof cookie.value !== "string") continue;
+      const payload: Record<string, unknown> = {
+        name: cookie.name,
+        value: cookie.value,
+        url: cookie.url?.trim() || `https://${resolveCookieDomain(cookie) ?? "gemini.google.com"}`,
+        path: cookie.path ?? "/",
+        secure: cookie.secure ?? true,
+        httpOnly: cookie.httpOnly ?? false,
+      };
+      if (cookie.sameSite === "Lax" || cookie.sameSite === "Strict" || cookie.sameSite === "None") {
+        payload.sameSite = cookie.sameSite;
+      }
+      try {
+        const result = await Network.setCookie(payload);
+        if (result?.success) {
+          applied += 1;
+        }
+      } catch (error) {
+        log?.(
+          `[gemini-web] Failed to set cookie ${cookie.name}: ${error instanceof Error ? error.message : String(error ?? "")}`,
+        );
+      }
+    }
+    return applied;
+  } catch (error) {
+    const allowErrors = browserConfig?.allowCookieErrors ?? false;
+    const message = error instanceof Error ? error.message : String(error ?? "");
+    if (allowErrors) {
+      log?.(`[gemini-web] Cookie sync failed for Deep Think (continuing): ${message}`);
+      return 0;
+    }
+    throw error;
   }
 }
 

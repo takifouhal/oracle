@@ -152,18 +152,57 @@ async function typePrompt(ctx: ProviderDomFlowContext): Promise<void> {
   const inputSelector = asSelectorLiteral(GEMINI_DEEP_THINK_SELECTORS.input);
   const typeResult = await ctx.evaluate<string>(
     `(() => {
-      const editor = document.querySelector(${inputSelector});
-      if (!(editor instanceof HTMLElement)) return 'no-editor';
-      editor.focus();
-      editor.textContent = '';
-      if (typeof document.execCommand === 'function') {
-        document.execCommand('insertText', false, ${JSON.stringify(ctx.prompt)});
-      } else {
-        editor.textContent = ${JSON.stringify(ctx.prompt)};
-        editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: ${JSON.stringify(ctx.prompt)} }));
+      try {
+        const root = document.querySelector(${inputSelector});
+        if (!(root instanceof HTMLElement)) return 'no-editor';
+        const editor = root.matches('textarea, input, [contenteditable="true"]')
+          ? root
+          : root.querySelector('textarea, input, [contenteditable="true"]') || root;
+        if (!(editor instanceof HTMLElement)) return 'no-editor';
+        const prompt = ${JSON.stringify(ctx.prompt)};
+        const readText = () => {
+          if (editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement) {
+            return editor.value || '';
+          }
+          return editor.innerText || editor.textContent || '';
+        };
+        const dispatchTextEvents = () => {
+          const inputEventOptions = {
+            bubbles: true,
+            cancelable: true,
+            data: prompt,
+            inputType: 'insertText',
+          };
+          if (typeof InputEvent === 'function') {
+            editor.dispatchEvent(new InputEvent('beforeinput', inputEventOptions));
+            editor.dispatchEvent(new InputEvent('input', { ...inputEventOptions, cancelable: false }));
+          } else {
+            editor.dispatchEvent(new Event('beforeinput', { bubbles: true, cancelable: true }));
+            editor.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          editor.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+        editor.focus();
+        if (editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement) {
+          editor.value = '';
+          editor.value = prompt;
+          dispatchTextEvents();
+        } else {
+          editor.textContent = '';
+          if (typeof document.execCommand === 'function') {
+            document.execCommand('selectAll', false);
+            document.execCommand('insertText', false, prompt);
+          }
+          if (!readText().trim()) {
+            editor.replaceChildren(document.createTextNode(prompt));
+            dispatchTextEvents();
+          }
+        }
+        const typed = readText().trim().length > 0;
+        return typed ? 'typed' : 'empty';
+      } catch (error) {
+        return 'error:' + (error instanceof Error ? error.message : String(error));
       }
-      const typed = (editor.textContent || '').trim().length > 0;
-      return typed ? 'typed' : 'empty';
     })()`,
   );
   if (typeResult !== "typed") {

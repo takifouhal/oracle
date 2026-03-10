@@ -32,7 +32,8 @@ export async function openGeminiBrowserSession(
 ): Promise<GeminiBrowserSession> {
   const { browserConfig, keepBrowserDefault, purpose, log } = input;
   const profileDir =
-    browserConfig?.manualLoginProfileDir ?? path.join(os.homedir(), ".oracle", "browser-profile");
+    browserConfig?.manualLoginProfileDir ??
+    path.join(os.homedir(), ".oracle", "gemini-browser-profile");
   await mkdir(profileDir, { recursive: true });
 
   const resolvedConfig = resolveBrowserConfig({
